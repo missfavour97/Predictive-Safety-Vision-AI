@@ -1,17 +1,20 @@
 from collections import deque
 from pathlib import Path
+import queue
 import subprocess
+import threading
 import time
 import cv2
 import numpy as np
 import torch
+
 from model import ViolenceClassifier
 
 
 FRAMES_PER_WINDOW = 16
 WINDOW_SECONDS = 5
 INFERENCE_INTERVAL = 1.0
-FIGHT_THRESHOLD = 0.40
+FIGHT_THRESHOLD = 0.50
 ALERT_AFTER_WINDOWS = 2
 ALERT_COOLDOWN_SECONDS = 15
 IMAGE_SIZE = (112, 112)
@@ -28,16 +31,95 @@ model.eval()
 camera = cv2.VideoCapture(0)
 if not camera.isOpened():
     raise RuntimeError(
-        "Could not open the camera. Check that VS Code has camera permission "
-        "in System Settings > Privacy & Security > Camera."
+        "Could not open the camera. Check VS Code camera permission in "
+        "System Settings > Privacy & Security > Camera."
     )
 
 frame_buffer = deque()
-last_inference_time = 0.0
-last_alert_time = -ALERT_COOLDOWN_SECONDS
-fight_score = None
-consecutive_high_scores = 0
-alert_latched = False
+inference_queue = queue.Queue(maxsize=1)
+stop_event = threading.Event()
+result_lock = threading.Lock()
+
+shared_result = {
+    "fight_score": None,
+    "alert_active": False,
+}
+
+
+def inference_worker():
+    consecutive_high_scores = 0
+    alert_latched = False
+    last_alert_time = -ALERT_COOLDOWN_SECONDS
+
+    while not stop_event.is_set():
+        try:
+            sampled_frames = inference_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+
+        try:
+            video = (
+                torch.from_numpy(sampled_frames)
+                .permute(0, 3, 1, 2)
+                .float()
+                .div(255)
+                .unsqueeze(0)
+                .to(device)
+            )
+
+            with torch.no_grad():
+                scores = torch.softmax(model(video), dim=1)[0]
+                fight_score = scores[1].item()
+
+            now = time.monotonic()
+
+            if fight_score >= FIGHT_THRESHOLD:
+                consecutive_high_scores += 1
+            else:
+                consecutive_high_scores = 0
+                alert_latched = False
+
+            alert_active = consecutive_high_scores >= ALERT_AFTER_WINDOWS
+            cooldown_finished = (
+                now - last_alert_time >= ALERT_COOLDOWN_SECONDS
+            )
+
+            if alert_active and not alert_latched and cooldown_finished:
+                if Path(ALARM_SOUND).is_file():
+                    subprocess.Popen(
+                        [
+                            "sh",
+                            "-c",
+                            'for i in 1 2 3; do afplay "$1"; done',
+                            "alarm",
+                            ALARM_SOUND,
+                        ]
+                    )
+                else:
+                    print("\a", end="", flush=True)
+
+                print(
+                    f"ALERT: possible violence "
+                    f"(fight score {fight_score:.1%})"
+                )
+                last_alert_time = now
+                alert_latched = True
+
+            with result_lock:
+                shared_result["fight_score"] = fight_score
+                shared_result["alert_active"] = alert_active
+
+        except Exception as error:
+            print(f"Inference error: {error}")
+
+        finally:
+            inference_queue.task_done()
+
+
+worker = threading.Thread(target=inference_worker, daemon=True)
+worker.start()
+
+last_submission_time = 0.0
 
 print("Camera monitor started. Press Q in the video window to quit.")
 
@@ -59,10 +141,14 @@ try:
 
         buffer_ready = (
             len(frame_buffer) >= FRAMES_PER_WINDOW
-            and frame_buffer[-1][0] - frame_buffer[0][0] >= WINDOW_SECONDS * 0.8
+            and frame_buffer[-1][0] - frame_buffer[0][0]
+            >= WINDOW_SECONDS * 0.8
         )
 
-        if buffer_ready and now - last_inference_time >= INFERENCE_INTERVAL:
+        if (
+            buffer_ready
+            and now - last_submission_time >= INFERENCE_INTERVAL
+        ):
             indices = np.linspace(
                 0, len(frame_buffer) - 1, FRAMES_PER_WINDOW, dtype=int
             )
@@ -70,66 +156,36 @@ try:
                 [frame_buffer[index][1] for index in indices]
             )
 
-            video = (
-                torch.from_numpy(sampled_frames)
-                .permute(0, 3, 1, 2)
-                .float()
-                .div(255)
-                .unsqueeze(0)
-                .to(device)
-            )
+            # Keep only the newest pending clip if inference is behind.
+            try:
+                inference_queue.put_nowait(sampled_frames)
+            except queue.Full:
+                try:
+                    inference_queue.get_nowait()
+                    inference_queue.task_done()
+                except queue.Empty:
+                    pass
 
-            with torch.no_grad():
-                scores = torch.softmax(model(video), dim=1)[0]
-                fight_score = scores[1].item()
+                try:
+                    inference_queue.put_nowait(sampled_frames)
+                except queue.Full:
+                    pass
 
-            last_inference_time = now
+            last_submission_time = now
 
-            if fight_score >= FIGHT_THRESHOLD:
-                consecutive_high_scores += 1
-            else:
-                consecutive_high_scores = 0
-                alert_latched = False
-
-            cooldown_finished = (
-                now - last_alert_time >= ALERT_COOLDOWN_SECONDS
-            )
-
-            if (
-                consecutive_high_scores >= ALERT_AFTER_WINDOWS
-                and not alert_latched
-                and cooldown_finished
-            ):
-                if Path(ALARM_SOUND).is_file():
-                    subprocess.Popen(
-                        [
-                            "sh",
-                            "-c",
-                            'for i in 1 2 3; do afplay "$1"; done',
-                            "alarm",
-                            ALARM_SOUND,
-                        ]
-                    )
-                else:
-                    print("\a", end="", flush=True)
-
-                print(
-                    f"ALERT: possible violence "
-                    f"(fight score {fight_score:.1%})"
-                )
-                last_alert_time = now
-                alert_latched = True
+        with result_lock:
+            fight_score = shared_result["fight_score"]
+            alert_active = shared_result["alert_active"]
 
         if fight_score is None:
-            status = "Building 5-second video window..."
-        elif fight_score >= FIGHT_THRESHOLD:
+            status = "Building video window..."
+            color = (0, 255, 0)
+        elif alert_active:
             status = f"Possible violence ({fight_score:.1%})"
+            color = (0, 0, 255)
         else:
             status = f"Fight score: {fight_score:.1%}"
-
-        color = (0, 0, 255) if (
-            fight_score is not None and fight_score >= FIGHT_THRESHOLD
-        ) else (0, 255, 0)
+            color = (0, 255, 0)
 
         cv2.putText(
             frame,
@@ -146,5 +202,6 @@ try:
             break
 
 finally:
+    stop_event.set()
     camera.release()
     cv2.destroyAllWindows()
