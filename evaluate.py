@@ -10,6 +10,11 @@ def parse_args():
         description="Evaluate the classifier and show its confusion matrix."
     )
     parser.add_argument("--data-root", default="Dataset")
+    parser.add_argument(
+        "--include-rlvs",
+        action="store_true",
+        help="Include the deterministic RLVS split under Dataset.",
+    )
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument(
         "--checkpoint", default="checkpoints/fine_tuned_model.pth"
@@ -22,7 +27,9 @@ def main():
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
     loader = DataLoader(
-        ViolenceVideoDataset(args.split, root=args.data_root),
+        ViolenceVideoDataset(
+            args.split, root=args.data_root, include_rlvs=args.include_rlvs
+        ),
         batch_size=4,
         shuffle=False,
         num_workers=0,
