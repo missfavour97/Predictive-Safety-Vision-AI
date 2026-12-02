@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 
 import cv2
 import numpy as np
@@ -18,6 +19,7 @@ class ViolenceVideoDataset(Dataset):
         root: str = "Dataset",
         frames_per_video: int = 16,
         image_size: tuple[int, int] = (112, 112),
+        include_rlvs: bool = False,
     ):
         if split not in SUPPORTED_SPLITS:
             raise ValueError(
@@ -42,6 +44,26 @@ class ViolenceVideoDataset(Dataset):
             self.samples.extend(
                 (video_path, label) for video_path in sorted(videos)
             )
+
+        # RLVS has class folders but no train/validation/test split. Assign each
+        # filename reproducibly to 80/10/10 so files are never moved or copied.
+        if include_rlvs:
+            rlvs_root = Path(root) / "Real Life Violence Dataset"
+            if not rlvs_root.is_dir():
+                raise FileNotFoundError(
+                    f"RLVS folder not found: {rlvs_root}. Place it inside Dataset."
+                )
+            for class_name, label in (("NonViolence", 0), ("Violence", 1)):
+                class_dir = rlvs_root / class_name
+                if not class_dir.is_dir():
+                    raise FileNotFoundError(f"Folder not found: {class_dir}")
+                for video_path in sorted(class_dir.iterdir()):
+                    if not video_path.is_file() or video_path.suffix.lower() not in VIDEO_EXTENSIONS:
+                        continue
+                    value = int(hashlib.sha256(video_path.name.encode()).hexdigest()[:8], 16) % 100
+                    assigned_split = "train" if value < 80 else "val" if value < 90 else "test"
+                    if assigned_split == split:
+                        self.samples.append((video_path, label))
 
         if not self.samples:
             raise RuntimeError(f"No supported video files found under {self.root}")

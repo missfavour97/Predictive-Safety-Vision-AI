@@ -21,6 +21,11 @@ def parse_args():
     )
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument(
+        "--include-rlvs",
+        action="store_true",
+        help="Add the Real Life Violence Situations videos under Dataset.",
+    )
     return parser.parse_args()
 
 
@@ -39,13 +44,13 @@ def main():
     print(f"Using device: {device}", flush=True)
 
     train_loader = DataLoader(
-        ViolenceVideoDataset("train", root=args.data_root),
+        ViolenceVideoDataset("train", root=args.data_root, include_rlvs=args.include_rlvs),
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=0,
     )
     val_loader = DataLoader(
-        ViolenceVideoDataset("val", root=args.data_root),
+        ViolenceVideoDataset("val", root=args.data_root, include_rlvs=args.include_rlvs),
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=0,
