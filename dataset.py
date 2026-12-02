@@ -34,6 +34,9 @@ class ViolenceVideoDataset(Dataset):
         for class_name, label in CLASS_LABELS:
             class_dir = self.root / class_name
             if not class_dir.is_dir():
+                if include_rlvs:
+                    # RLVS can be evaluated on its own when no RWF test split exists.
+                    continue
                 raise FileNotFoundError(f"Folder not found: {class_dir}")
 
             videos = (
@@ -87,22 +90,38 @@ class ViolenceVideoDataset(Dataset):
                 0, frame_count - 1, self.frames_per_video, dtype=int
             )
 
+            # Decode sequentially instead of seeking to each frame. Some MP4
+            # files report a valid final frame count but fail random seeks near
+            # the end; sequential decoding handles those files correctly.
             frames = []
-            for frame_index in frame_indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
+            next_target = 0
+            frame_index = 0
+            last_frame_tensor = None
+            while frame_index < frame_count:
                 ok, frame = cap.read()
-
                 if not ok:
-                    raise RuntimeError(
-                        f"Could not read frame {frame_index} from {video_path}"
-                    )
+                    break
 
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame = cv2.resize(frame, self.image_size)
-                frame_tensor = (
-                    torch.from_numpy(frame).permute(2, 0, 1).float() / 255
-                )
-                frames.append(frame_tensor)
+                while (
+                    next_target < len(frame_indices)
+                    and frame_indices[next_target] <= frame_index
+                ):
+                    selected = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    selected = cv2.resize(selected, self.image_size)
+                    last_frame_tensor = (
+                        torch.from_numpy(selected).permute(2, 0, 1).float() / 255
+                    )
+                    frames.append(last_frame_tensor)
+                    next_target += 1
+                frame_index += 1
+
+            if last_frame_tensor is None:
+                raise RuntimeError(f"Video has no decodable frames: {video_path}")
+
+            # If a file ends earlier than its metadata claims, pad with its last
+            # decoded frame rather than aborting the whole training run.
+            while len(frames) < self.frames_per_video:
+                frames.append(last_frame_tensor)
         finally:
             cap.release()
 
